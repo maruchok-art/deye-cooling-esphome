@@ -24,48 +24,6 @@ yaxis:
       tickAmount: 7
       title:
         text: Оберти RPM
-apex_config:
-  annotations:
-    yaxis:
-      - "y": 45
-        yAxisIndex: 0
-        borderColor: "#ff9800"
-        strokeDashArray: 4
-        label:
-          text: Start 45°C
-          textAnchor: start
-          position: left
-          offsetX: 5
-          style:
-            color: "#ff9800"
-            fontSize: 10px
-            background: transparent
-      - "y": 60
-        yAxisIndex: 0
-        borderColor: "#f44336"
-        strokeDashArray: 4
-        label:
-          text: Max 60°C
-          textAnchor: start
-          position: left
-          offsetX: 5
-          style:
-            color: "#f44336"
-            fontSize: 10px
-            background: transparent
-      - "y": 65
-        yAxisIndex: 0
-        borderColor: "#b71c1c"
-        strokeDashArray: 2
-        label:
-          text: EMER 65°C
-          textAnchor: start
-          position: left
-          offsetX: 5
-          style:
-            color: "#b71c1c"
-            fontSize: 10px
-            background: transparent
 series:
   - entity: sensor.deye_dc_temperature
     name: Температура DC
@@ -97,3 +55,46 @@ series:
     group_by:
       func: last
       duration: 2min
+  # Порогові лінії беруться з number-сутностей, тому завжди збігаються з поточними налаштуваннями
+  - entity: number.deye_cooling_start_temp_degc
+    name: Start
+    yaxis_id: temp
+    type: line
+    color: "#ff9800"
+    stroke_width: 1
+    stroke_dash: 4
+    curve: stepline
+    show:
+      in_header: false
+      legend_value: false
+    group_by:
+      func: last
+      duration: 5min
+  - entity: number.deye_cooling_max_temp_degc
+    name: Max
+    yaxis_id: temp
+    type: line
+    color: "#f44336"
+    stroke_width: 1
+    stroke_dash: 4
+    curve: stepline
+    show:
+      in_header: false
+      legend_value: false
+    group_by:
+      func: last
+      duration: 5min
+  - entity: number.deye_cooling_emer_temp_degc
+    name: EMER
+    yaxis_id: temp
+    type: line
+    color: "#b71c1c"
+    stroke_width: 1
+    stroke_dash: 2
+    curve: stepline
+    show:
+      in_header: false
+      legend_value: false
+    group_by:
+      func: last
+      duration: 5min
