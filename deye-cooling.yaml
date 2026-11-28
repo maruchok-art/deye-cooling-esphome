@@ -19,9 +19,9 @@ esp32:
   framework: {type: arduino}
 
 wifi:
-  ssid: "YOUR_WIFI_SSID"
-  password: "YOUR_WIFI_PASSWORD"
-  use_address: "YOUR_ESP32_IP_ADDRESS"
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  use_address: 10.10.20.103
   reboot_timeout: 0s
   ap:
     ssid: "${device_name}_fallback"
@@ -30,6 +30,7 @@ captive_portal:
 web_server:
   port: 80
   version: 3
+  local: true   # ресурси веб-інтерфейсу зашиті в прошивку — працює без інтернету
 logger:
   level: INFO
 api:
@@ -44,11 +45,20 @@ globals:
   - id: failsafe_timeout_ms
     type: uint32_t
     initial_value: '600000'
+  # час останнього реального значення температури (для heartbeat нижче)
+  - id: last_temp_time
+    type: uint32_t
+    initial_value: '0'
+  # true, поки "сира" температура не опуститься нижче порогу виходу з аварії
+  - id: emergency_active
+    type: bool
+    initial_value: 'false'
 
 # ==========================================
 # ТЕМПЕРАТУРНІ ПОРОГИ
 # ==========================================
 number:
+  # Швидкість = Idle при температурі <= Start і зростає лінійно до Max Speed при Max Temp.
   - platform: template
     name: "Start Temp (°C)"
     id: temp_start
@@ -82,10 +92,12 @@ number:
     restore_value: true
     icon: "mdi:thermometer-alert"
 
+  # Гістерезис ВИХОДУ з аварійного режиму: 100% тримається, поки
+  # температура не впаде нижче (Emer Temp - Hysteresis).
   - platform: template
     name: "Hysteresis (°C)"
     id: temp_hysteresis
-    min_value: 0.0
+    min_value: 1.0
     max_value: 5.0
     step: 0.5
     initial_value: 2.0
@@ -118,6 +130,7 @@ number:
     restore_value: true
     icon: "mdi:fan-speed-3"
 
+  # Мінімум при втраті даних; якщо вентилятор уже крутиться швидше — швидкість зберігається.
   - platform: template
     name: "Failsafe Speed (%)"
     id: speed_failsafe
@@ -161,6 +174,12 @@ button:
           value: 40.0
       - logger.log: "Налаштування скинуто до базових!"
 
+  # Звичайний перезапуск з повним стартом керування
+  - platform: restart
+    name: "Restart"
+    icon: "mdi:restart"
+
+  # Увага: безпечний режим — керування вентилятором НЕ працює, поки не перезавантажити пристрій
   - platform: safe_mode
     name: "Restart (Safe Mode)"
     icon: "mdi:restart-alert"
@@ -174,10 +193,12 @@ text_sensor:
       name: "IP Address"
       icon: "mdi:ip-network"
 
-  - platform: template
+  - platform: uptime
     name: "Uptime"
-    id: uptime_human
     icon: "mdi:clock-start"
+    update_interval: 60s
+    format:
+      separator: " "
 
 switch:
   - platform: template
@@ -212,27 +233,6 @@ sensor:
     update_interval: 60s
     icon: "mdi:wifi"
 
-  - platform: uptime
-    name: "Uptime Raw"
-    id: uptime_sensor
-    update_interval: 60s
-    internal: true
-    on_raw_value:
-      then:
-        - text_sensor.template.publish:
-            id: uptime_human
-            state: !lambda |-
-              int seconds = round(id(uptime_sensor).raw_state);
-              int days    = seconds / 86400; seconds %= 86400;
-              int hours   = seconds / 3600;  seconds %= 3600;
-              int minutes = seconds / 60;    seconds %= 60;
-              return (
-                (days    ? to_string(days)    + "d " : "") +
-                (hours   ? to_string(hours)   + "h " : "") +
-                (minutes ? to_string(minutes) + "m " : "") +
-                (to_string(seconds) + "s")
-              ).c_str();
-
   - platform: pulse_counter
     pin:
       number: GPIO17
@@ -241,6 +241,8 @@ sensor:
     name: "Deye Fan Real Speed"
     icon: "mdi:speedometer"
     id: fan_rpm
+    state_class: measurement
+    accuracy_decimals: 0
     update_interval: 2s
     filters:
       - multiply: 0.5
@@ -252,61 +254,99 @@ sensor:
     name: "Fan Power (%)"
     unit_of_measurement: "%"
     icon: "mdi:fan"
-    lambda: 'return (float)id(deye_fan).speed;'
+    state_class: measurement
+    accuracy_decimals: 0
+    lambda: 'return id(deye_fan).state ? (float)id(deye_fan).speed : 0.0f;'
     update_interval: 5s
 
+  # --- Температура DC: "сире" значення з HA ---------------------------------
+  # Відсікає сміття від Solarman (раніше траплялися 609.5 / -100 °C), оновлює
+  # таймер failsafe і перевіряє аварійний поріг БЕЗ згладжування.
   - platform: homeassistant
     entity_id: sensor.deye_dc_temperature
-    id: deye_dc_temp
+    id: deye_dc_temp_raw
     internal: true
     filters:
       - filter_out: nan
+      - lambda: |-
+          if (x < -20.0f || x > 100.0f) return {};
+          return x;
+    on_value:
+      then:
+        - lambda: 'id(last_valid_temp_time) = millis(); id(last_temp_time) = millis();'
+        # АВАРІЙНИЙ ПОРІГ — 100% одразу по сирому значенню
+        - if:
+            condition:
+              lambda: 'return x >= id(temp_emer).state;'
+            then:
+              - lambda: 'id(emergency_active) = true;'
+              - fan.turn_on:
+                  id: deye_fan
+                  speed: 100
+            else:
+              # вихід з аварії — із гістерезисом (мінімум 1 °C)
+              - if:
+                  condition:
+                    lambda: |-
+                      float clear_at = id(temp_emer).state - std::max(id(temp_hysteresis).state, 1.0f);
+                      return id(emergency_active) && x < clear_at;
+                  then:
+                    - lambda: 'id(emergency_active) = false;'
+                    - logger.log: "Аварійний режим знято, повертаюсь до автоматики"
+        # далі значення йде на згладжування для плавної кривої
+        - sensor.template.publish:
+            id: deye_dc_temp_smooth
+            state: !lambda 'return x;'
+
+  # --- Heartbeat: Solarman живий, навіть якщо температура довго не змінюється ---
+  # HA передає значення лише при зміні. Поки оновлюється потужність і температура
+  # приходила хоча б раз за годину, failsafe не спрацьовує.
+  - platform: homeassistant
+    entity_id: sensor.deye_power
+    id: deye_heartbeat
+    internal: true
+    filters:
+      - filter_out: nan
+    on_value:
+      then:
+        - lambda: |-
+            uint32_t t = id(last_temp_time);
+            if (t > 0 && millis() - t < 3600000UL) id(last_valid_temp_time) = millis();
+
+  # --- Температура DC: згладжена, за нею працює плавна крива ----------------
+  - platform: template
+    name: "DC Temp (smoothed)"
+    id: deye_dc_temp_smooth
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    update_interval: never
+    filters:
       - exponential_moving_average:
           alpha: 0.1
           send_every: 3
     on_value:
       then:
-        - lambda: 'id(last_valid_temp_time) = millis();'
-        # 1. АВАРІЙНИЙ ПОРІГ — завжди 100% миттєво
+        # АВТОМАТИКА (не втручається під час аварії)
         - if:
             condition:
-              lambda: 'return x >= id(temp_emer).state;'
+              lambda: 'return id(auto_mode).state && !id(emergency_active);'
             then:
               - fan.turn_on:
                   id: deye_fan
-                  speed: 100
-            else:
-              # 2. АВТОМАТИКА
-              - if:
-                  condition:
-                    lambda: 'return id(auto_mode).state;'
-                  then:
-                    - fan.turn_on:
-                        id: deye_fan
-                        speed: !lambda |-
-                          float t = x;
-                          float t_start = id(temp_start).state;
-                          float t_max = id(temp_max).state;
-                          float s_min = id(speed_idle).state;
-                          float s_max = id(speed_max).state;
-                          float hysteresis = id(temp_hysteresis).state;
+                  speed: !lambda |-
+                    float t = x;
+                    float t_start = id(temp_start).state;
+                    // захист від некоректних налаштувань: Max Temp завжди вище Start Temp
+                    float t_max = std::max(id(temp_max).state, t_start + 1.0f);
+                    float s_min = id(speed_idle).state;
+                    float s_max = id(speed_max).state;
 
-                          static float last_calc = 0;
-                          float effective_start = (last_calc > s_min)
-                                                  ? (t_start - hysteresis)
-                                                  : t_start;
-
-                          float new_speed;
-                          if (t < effective_start) {
-                            new_speed = s_min;
-                          } else {
-                            if (t_max <= t_start) return (int)s_min;
-                            float calc = s_min + (s_max - s_min) *
-                                         ((t - effective_start) / (t_max - effective_start));
-                            new_speed = std::min(s_max, std::max(s_min, calc));
-                          }
-                          last_calc = new_speed;
-                          return (int)new_speed;
+                    if (t <= t_start) return (int) s_min;
+                    float calc = s_min + (s_max - s_min) * ((t - t_start) / (t_max - t_start));
+                    return (int) roundf(std::min(s_max, std::max(s_min, calc)));
 
 # ==========================================
 # BINARY SENSOR
@@ -323,28 +363,52 @@ binary_sensor:
       bool never = (last_time == 0 && now > timeout);
       bool stale = (last_time > 0 && (now - last_time) > timeout);
       return never || stale;
+    on_press:
+      - logger.log:
+          level: WARN
+          format: "Немає даних про температуру понад 10 хв! Аварійний обдув."
+    # спрацьовує і один раз при старті (unknown -> off), тому текст нейтральний
+    on_release:
+      - logger.log: "Failsafe неактивний"
+
+  # Вентилятор має крутитися, але тахометр показує майже нуль 30 с поспіль:
+  # заклинив, відпав роз'єм або обірвався дріт тахометра.
+  - platform: template
+    name: "Fan Stalled"
+    id: fan_stalled
+    device_class: problem
+    lambda: |-
+      if (!id(deye_fan).state || id(deye_fan).speed < 20) return false;
+      float rpm = id(fan_rpm).state;
+      return !std::isnan(rpm) && rpm < 300.0f;
+    filters:
+      - delayed_on: 30s
+
+  # Аварійний режим (100%) активний
+  - platform: template
+    name: "Emergency Active"
+    id: emergency_sensor
+    device_class: heat
+    lambda: 'return id(emergency_active);'
 
 # ==========================================
 # ЗАХИСНІ ІНТЕРВАЛИ
 # ==========================================
 interval:
-  # 1. FAILSAFE — втрата даних понад 10 хвилин
+  # 1. FAILSAFE — втрата даних понад 10 хвилин.
+  #    Тримає не менше Failsafe Speed, але не знижує оберти, якщо вони вже вищі.
   - interval: 10s
     then:
       - if:
           condition:
-            lambda: |-
-              uint32_t now = millis();
-              uint32_t last_time = id(last_valid_temp_time);
-              uint32_t timeout = id(failsafe_timeout_ms);
-              bool never_received = (last_time == 0 && now > timeout);
-              bool data_stale = (last_time > 0 && (now - last_time) > timeout);
-              return never_received || data_stale;
+            binary_sensor.is_on: failsafe_active
           then:
             - fan.turn_on:
                 id: deye_fan
-                speed: !lambda 'return id(speed_failsafe).state;'
-            - lambda: 'ESP_LOGW("failsafe", "Немає даних від HA понад 10 хв! Аварійний обдув.");'
+                speed: !lambda |-
+                  int fs = (int) id(speed_failsafe).state;
+                  int cur = id(deye_fan).state ? (int) id(deye_fan).speed : 0;
+                  return cur > fs ? cur : fs;
 
   # 2. ЗАХИСТ ВІД ЗУПИНКИ — не дає впасти нижче 20%
   - interval: 2s
